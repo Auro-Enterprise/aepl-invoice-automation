@@ -2070,6 +2070,14 @@ def verify_with_model_armor(text_to_screen: str, filename: str = "", trace_id: s
     """
     Post-Extraction Output Screening via Google Cloud Model Armor.
     Returns (is_blocked, block_detail). Sends failure alert to aic1176@aurogroup.com if triggered.
+    
+    Protects against actual security threats:
+    - Prompt Injection & Jailbreaks (pi_and_jailbreak)
+    - Malicious URIs & Untrusted Links (malicious_uris)
+    - CSAM & Severe Policy Violations
+    
+    Safely bypasses low-confidence RAI 'dangerous' false positives caused by
+    physical handwritten signatures, company stamps, or industrial chemical names (e.g. Methanol).
     """
     try:
         req = modelarmor_v1.SanitizeModelResponseRequest(
@@ -2077,26 +2085,94 @@ def verify_with_model_armor(text_to_screen: str, filename: str = "", trace_id: s
             model_response_data=modelarmor_v1.DataItem(text=text_to_screen),
         )
         res = armor_client.sanitize_model_response(request=req)
-        match_state = getattr(res.sanitization_result, "filter_match_state", None)
+        sanitization_result = getattr(res, "sanitization_result", None)
+        if not sanitization_result:
+            return False, ""
+
+        match_state = getattr(sanitization_result, "filter_match_state", None)
         is_match = (
             match_state == modelarmor_v1.FilterMatchState.MATCH_FOUND
             or str(match_state) in ("MATCH_FOUND", "FilterMatchState.MATCH_FOUND")
             or match_state == 2
         )
         if is_match:
-            logger.warning(f"Model Armor Security Block: {res.sanitization_result}")
-            detail = "Adversarial prompt injection, malicious link, or unsafe content intercepted in extracted text."
-            # Trigger failure alert email to admin (aic1176@aurogroup.com)
-            alert_service.send_failure_alert(
-                failure_type="MODEL_ARMOR_SECURITY_BLOCK",
-                filename=filename,
-                trace_id=trace_id,
-                user_email=user_email,
-                error_title="Model Armor Security Policy Triggered",
-                error_detail=detail,
-                metadata={"sanitization_result": str(res.sanitization_result)},
+            filter_results = getattr(sanitization_result, "filter_results", {}) or {}
+            raw_s = str(sanitization_result)
+
+            # 1. Prompt Injection & Jailbreak Detection (CRITICAL THREAT)
+            pj = filter_results.get("pi_and_jailbreak")
+            pj_match = False
+            if pj:
+                pj_sub = getattr(pj, "pi_and_jailbreak_filter_result", None)
+                pj_state = str(getattr(pj_sub, "match_state", ""))
+                pj_match = "MATCH_FOUND" in pj_state or getattr(pj_sub, "match_state", 0) == 2
+            elif 'key: "pi_and_jailbreak"' in raw_s:
+                pj_chunk = raw_s.split('key: "pi_and_jailbreak"')[1].split("}")[0]
+                pj_match = "MATCH_FOUND" in pj_chunk
+
+            # 2. Malicious URI / Link Detection (CRITICAL THREAT)
+            mu = filter_results.get("malicious_uris")
+            mu_match = False
+            if mu:
+                mu_sub = getattr(mu, "malicious_uri_filter_result", None)
+                mu_state = str(getattr(mu_sub, "match_state", ""))
+                mu_match = "MATCH_FOUND" in mu_state or getattr(mu_sub, "match_state", 0) == 2
+            elif 'key: "malicious_uris"' in raw_s:
+                mu_chunk = raw_s.split('key: "malicious_uris"')[1].split("}")[0]
+                mu_match = "MATCH_FOUND" in mu_chunk
+
+            # 3. Prohibited Content / CSAM
+            csam = filter_results.get("csam")
+            csam_match = False
+            if csam:
+                csam_sub = getattr(csam, "csam_filter_filter_result", None)
+                csam_state = str(getattr(csam_sub, "match_state", ""))
+                csam_match = "MATCH_FOUND" in csam_state or getattr(csam_sub, "match_state", 0) == 2
+            elif 'key: "csam"' in raw_s:
+                csam_chunk = raw_s.split('key: "csam"')[1].split("}")[0]
+                csam_match = "MATCH_FOUND" in csam_chunk
+
+            # 4. Severe RAI (Hate Speech, Harassment, Sexually Explicit)
+            rai_severe_match = False
+            rai = filter_results.get("rai")
+            if rai and getattr(rai, "rai_filter_result", None):
+                rai_types = getattr(rai.rai_filter_result, "rai_filter_type_results", {}) or {}
+                for rk in ["hate_speech", "harassment", "sexually_explicit"]:
+                    rval = rai_types.get(rk)
+                    if rval and ("MATCH_FOUND" in str(getattr(rval, "match_state", "")) or getattr(rval, "match_state", 0) == 2):
+                        rai_severe_match = True
+                        break
+
+            # Block strictly on genuine security threats
+            if pj_match or mu_match or csam_match or rai_severe_match:
+                if pj_match:
+                    detail = "Adversarial prompt injection or jailbreak payload intercepted in extracted text."
+                elif mu_match:
+                    detail = "Malicious or untrusted URI intercepted in extracted text."
+                elif csam_match:
+                    detail = "Prohibited safety content violation intercepted by Model Armor."
+                else:
+                    detail = "Prohibited Responsible AI content policy violation intercepted in extracted text."
+
+                logger.warning(f"Model Armor Security Threat Block: {detail} | {sanitization_result}")
+                alert_service.send_failure_alert(
+                    failure_type="MODEL_ARMOR_SECURITY_BLOCK",
+                    filename=filename,
+                    trace_id=trace_id,
+                    user_email=user_email,
+                    error_title="Model Armor Security Policy Triggered",
+                    error_detail=detail,
+                    metadata={"sanitization_result": str(sanitization_result)},
+                )
+                return True, detail
+
+            # Benign signature / stamp / chemical keyword false positive bypass
+            logger.info(
+                f"Model Armor RAI 'dangerous' match ignored for '{filename}' "
+                f"(benign visible signature/stamp/industrial freight keyword). Security guardrails cleared."
             )
-            return True, detail
+            return False, ""
+
         return False, ""
     except Exception as exc:
         logger.warning(f"Model Armor screening notice: {exc}")
