@@ -1623,7 +1623,10 @@ class ItemDataModel(BaseModel):
 
 
 class ExtractionHeaderDataModel(BaseModel):
-    RefDocNo: Optional[str] = Field(default=None, description="Vendor Tax Invoice Number")
+    RefDocNo: Optional[str] = Field(
+        default=None,
+        description="Exact verbatim Vendor Tax Invoice Number as printed, preserving all trailing/internal slashes, hyphens, and symbols (e.g. '2608807/', 'ACR/26-27/3145').",
+    )
     DocDate: Optional[str] = Field(default=None, description="Invoice Date strictly converted and output as DD.MM.YYYY")
     PONumber: Optional[str] = Field(default=None, description="10-digit SAP Purchase Order Number, purely numeric")
     SES: Optional[str] = Field(default=None, description="10-digit Service Entry Sheet starting with 1 if applicable")
@@ -1650,7 +1653,15 @@ GEMINI_EXTRACTION_SCHEMA = {
         "HeaderData": {
             "type": "OBJECT",
             "properties": {
-                "RefDocNo": {"type": "STRING", "nullable": True, "description": "Vendor invoice number (e.g. ACR/26-27/3145)."},
+                "RefDocNo": {
+                    "type": "STRING",
+                    "nullable": True,
+                    "description": (
+                        "Exact verbatim Vendor Invoice Number as printed, strictly preserving all characters including any "
+                        "trailing or internal slashes (/), hyphens (-), and prefixes/suffixes "
+                        "(e.g. '2608807/', 'ACR/26-27/3145'). Never strip a trailing slash."
+                    ),
+                },
                 "DocDate": {"type": "STRING", "nullable": True, "description": "Document date strictly in DD.MM.YYYY format (e.g. 24.10.2026)."},
                 "PONumber": {"type": "STRING", "nullable": True, "description": "10-digit numeric Purchase Order (e.g. 6000023424 or 6000029051)."},
                 "SES": {"type": "STRING", "nullable": True, "description": "10-digit numeric Service Entry Sheet starting with 1. Null if absent."},
@@ -2620,7 +2631,7 @@ You are an expert Accounts Payable Data Extraction Agent for SAP S/4HANA (MIR7/M
 - PONumber (CRITICAL): Search for explicit labels (e.g., "PO No", "Purchase Order", handwritten "PO:"). The value MUST be exactly 10 digits and purely numeric. If a handwritten "PO: ..." is inscribed (such as "PO: 6000023424"), prioritize it as the Purchase Order. Otherwise, extract the 10-digit Purchase Order or Buyer Order Number (e.g. 6000029051).
 - SES (CRITICAL): Search for Service Entry Sheet labels ("SES", "SERVICE ENTRY SHEET"). The value MUST be exactly 10 digits, purely numeric, and begin with "1". Return `null` if not present.
 - GRN (CRITICAL): Search for Goods Receipt Note / Material Document labels ("GRN", "GRN No", "GRN #", "GRN Number", "G.R.N.", "Goods Receipt Note", "Goods Receipt", "MIGO", "Material Document", "Material Doc", "MRN", "Material Receipt", "Store Receipt Voucher", "SRV", "Inward No", "Delivery Challan", "DC No"). The value MUST be exactly 10 digits, purely numeric, and begin with "5". If preceded by letters or symbols, extract the 10 numeric digits starting with 5. Return null if not present on the invoice.
-- RefDocNo: Extract the Invoice Number (e.g. ACR/26-27/3145).
+- RefDocNo (CRITICAL - EXACT VERBATIM): Extract the Vendor Invoice Number / Reference Document Number character-for-character exactly as printed on the invoice (e.g. "2608807/", "ACR/26-27/3145"). MUST strictly preserve ALL trailing, leading, or internal punctuation/symbols that are part of the printed value—especially trailing slashes "/" (e.g. if printed as "Invoice No. : 2608807/", extract "2608807/", NEVER strip the trailing "/"). Do NOT include the field label ("Invoice No.", "Inv No", ":"), only the full printed value.
 - DocDate (FORMAT RESTRICTION): Convert and output strictly as `DD.MM.YYYY` (e.g. "24-Oct-26" -> "24.10.2026").
 - CompName (Buyer Name): Extract the legal name of the entity RECEIVING the invoice (Billed To). Do NOT extract the vendor name. (e.g. "Auro Enterprises (India) Pvt Ltd").
 - CompCode:
@@ -2783,7 +2794,8 @@ async def process_single_invoice_document(
         types.Part.from_text(
             text=(
                 "Extract all data spanning across this invoice into a single structured JSON according to the schema. "
-                "Pay special attention to all header fields including Purchase Order (PO Number), Goods Receipt Note (GRN), "
+                "Pay special attention to all header fields including exact verbatim Invoice Number (RefDocNo — preserve any "
+                "trailing or internal slashes '/' such as '2608807/'), Purchase Order (PO Number), Goods Receipt Note (GRN), "
                 "and statutory Tax Collected at Source (TCS / 'TCS on Sales' amount in INR if present in the table rows or summary)."
             )
         )
@@ -2952,20 +2964,25 @@ async def process_single_invoice_document(
                     header["TCS"] = candidate_amt
                     logger.info(f"Corrected TCS from rate ({current_tcs}) to calculated monetary amount ({header['TCS']}).")
 
+            # Extract embedded PDF text once for post-processing fallbacks
+            need_tcs_fallback = not header.get("TCS") or float(header.get("TCS") or 0.0) == 0.0
+            raw_ref_doc = str(header.get("RefDocNo") or "").strip()
+            need_ref_slash_check = bool(raw_ref_doc and not raw_ref_doc.endswith("/"))
+
+            pdf_text = ""
+            if (need_tcs_fallback or need_ref_slash_check) and (
+                content.startswith(b"%PDF") or filename.lower().endswith(".pdf")
+            ):
+                try:
+                    doc = fitz.open(stream=content, filetype="pdf")
+                    pdf_text = "\n".join([page.get_text() for page in doc])
+                    doc.close()
+                except Exception:
+                    pdf_text = ""
+
             # 3. Document text stream / Regex scan fallback if TCS is still missing or 0
-            if not header.get("TCS") or float(header.get("TCS") or 0.0) == 0.0:
-                search_texts = []
-                if clean_text:
-                    search_texts.append(clean_text)
-                if content.startswith(b"%PDF") or filename.lower().endswith(".pdf"):
-                    try:
-                        doc = fitz.open(stream=content, filetype="pdf")
-                        pdf_text = "\n".join([page.get_text() for page in doc])
-                        doc.close()
-                        if pdf_text:
-                            search_texts.append(pdf_text)
-                    except Exception:
-                        pass
+            if need_tcs_fallback:
+                search_texts = [t for t in (clean_text, pdf_text) if t]
 
                 for stext in search_texts:
                     tcs_match = re.search(
@@ -2982,6 +2999,20 @@ async def process_single_invoice_document(
                                 break
                         except Exception:
                             pass
+
+            # 4. Preserve trailing '/' on RefDocNo if printed in PDF text but stripped by model
+            if need_ref_slash_check and pdf_text:
+                escaped_ref = re.escape(raw_ref_doc)
+                slash_match = re.search(
+                    rf"(?:Invoice|Inv\.?|Bill|Ref\.?)\s*(?:No\.?|Number|#)?\s*[:\-]?[\s\S]{{0,80}}?(?:^|[\s:#])({escaped_ref}/)(?=\s|$)",
+                    pdf_text,
+                    re.IGNORECASE | re.MULTILINE,
+                )
+                if slash_match:
+                    header["RefDocNo"] = slash_match.group(1)
+                    logger.info(
+                        f"Preserved trailing '/' on RefDocNo from PDF text: '{raw_ref_doc}' -> '{header['RefDocNo']}'."
+                    )
 
             # Guarantee all SAP standard header attributes are always initialized
             for f in ["DocDate", "RefDocNo", "PONumber", "SES", "GRN", "CompName", "CompCode", "BusinessPlace"]:
